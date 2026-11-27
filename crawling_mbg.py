@@ -1,6 +1,6 @@
 import logging
-import time
-from datetime import datetime, time as dt_time, timedelta, timezone
+import os
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import psycopg2
@@ -12,31 +12,22 @@ from googleapiclient.errors import HttpError
 # 1. KONFIGURASI
 # ============================================================
 
-API_KEY = "AIzaSyA7gbMnY9--NagvS2sOuPsb0TeGt_f_pYI"
+API_KEY = os.getenv("YOUTUBE_API_KEY") or os.getenv("API_KEY") or "AIzaSyA7gbMnY9--NagvS2sOuPsb0TeGt_f_pYI"
+DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://neondb_owner:npg_9sXRndLDI8eb@ep-lucky-lab-azg5qce1-pooler.c-3.ap-southeast-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require")
 
 DB_CONFIG = {
     "host": "localhost",
     "database": "youtube_mbg",
     "user": "postgres",
-    "password": "7805", 
+    "password": "7805",
     "port": "5432",
 }
 
 WIB = ZoneInfo("Asia/Jakarta")
-
-# Satu kata kunci sesuai kesepakatan.
 KEYWORD = "Makan Bergizi Gratis"
-
-# Video yang diunggah mulai 6 November 2026 sampai waktu pencarian.
 TANGGAL_MULAI_VIDEO = datetime(2026, 11, 6, 0, 0, tzinfo=WIB)
-
-JAM_MULAI = dt_time(22, 0)
-JAM_SELESAI = dt_time(23, 0)
-
-# Jeda antar putaran pemeriksaan dan frekuensi pencarian video.
-POLL_INTERVAL_MINUTES = 5
-SEARCH_REFRESH_MINUTES = 15
-
+BATAS_AWAL_KOMENTAR = None
+MAX_RUN_MINUTES = 10
 MAX_RESULTS = 100
 LOG_FILE = "etl_mbg.log"
 
@@ -45,13 +36,16 @@ LOG_FILE = "etl_mbg.log"
 # 2. LOGGING
 # ============================================================
 
+handlers = [logging.StreamHandler()]
+try:
+    handlers.append(logging.FileHandler(LOG_FILE, encoding="utf-8"))
+except OSError:
+    pass
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s",
-    handlers=[
-        logging.FileHandler(LOG_FILE, encoding="utf-8"),
-        logging.StreamHandler(),
-    ],
+    handlers=handlers,
 )
 logger = logging.getLogger(__name__)
 
@@ -70,14 +64,16 @@ def waktu_ke_utc(dt):
     ).replace("+00:00", "Z")
 
 
-def utc_ke_wib_naive(nilai):
-    """Mengubah waktu ISO dari YouTube (UTC) menjadi WIB tanpa timezone."""
+def parse_yt_ke_wib_aware(nilai):
     dt = datetime.fromisoformat(nilai.replace("Z", "+00:00"))
-    return dt.astimezone(WIB).replace(tzinfo=None)
+    return dt.astimezone(WIB)
+
+
+def utc_ke_wib_naive(nilai):
+    return parse_yt_ke_wib_aware(nilai).replace(tzinfo=None)
 
 
 def waktu_database_sekarang():
-    """Waktu crawling dalam WIB, disimpan sebagai timestamp tanpa timezone."""
     return waktu_sekarang().replace(tzinfo=None)
 
 
@@ -90,18 +86,24 @@ def masih_ada_waktu(batas_sesi):
 # ============================================================
 
 def koneksi_youtube():
-    if not API_KEY.strip():
-        raise ValueError("API_KEY masih kosong. Isi API Key YouTube terlebih dahulu.")
+    api_key = os.getenv("YOUTUBE_API_KEY") or os.getenv("API_KEY") or API_KEY
+    if not api_key or not api_key.strip():
+        raise ValueError(
+            "API_KEY masih kosong. Isi YOUTUBE_API_KEY atau API_KEY di Environment Variables terlebih dahulu."
+        )
 
     return build(
         "youtube",
         "v3",
-        developerKey=API_KEY,
+        developerKey=api_key.strip(),
         cache_discovery=False,
     )
 
 
 def koneksi_database():
+    database_url = os.getenv("DATABASE_URL") or DATABASE_URL
+    if database_url and database_url.strip():
+        return psycopg2.connect(database_url.strip())
     return psycopg2.connect(**DB_CONFIG)
 
 
@@ -127,20 +129,18 @@ def simpan_video(cursor, connection, video_id, informasi):
 
 
 # ============================================================
-# 6. PENCARIAN VIDEO SEJAK 6 NOVEMBER 2026
+# 6. PENCARIAN VIDEO BERDASARKAN WAKTU UPLOAD (created_at VIDEO)
 # ============================================================
 
 def cari_dan_simpan_video(youtube, cursor, connection, batas_sesi):
-    """
-    Mengambil seluruh halaman hasil pencarian selama waktu sesi masih tersedia.
-    Video yang sudah ada tidak dibuat ulang karena video_id adalah Primary Key.
-    """
     jumlah_ditemukan = 0
     page_token = None
     published_after = waktu_ke_utc(TANGGAL_MULAI_VIDEO)
     published_before = waktu_ke_utc(waktu_sekarang())
 
-    logger.info(f"Mencari video dengan kata kunci: {KEYWORD}")
+    logger.info(
+        f"Mencari video dengan kata kunci: '{KEYWORD}' (published_at >= {TANGGAL_MULAI_VIDEO.isoformat()})"
+    )
 
     while masih_ada_waktu(batas_sesi):
         try:
@@ -151,7 +151,7 @@ def cari_dan_simpan_video(youtube, cursor, connection, batas_sesi):
                 order="date",
                 publishedAfter=published_after,
                 publishedBefore=published_before,
-                maxResults=50,  # Batas maksimum search.list adalah 50.
+                maxResults=50,
                 pageToken=page_token,
             )
             response = request.execute()
@@ -193,51 +193,75 @@ def cari_dan_simpan_video(youtube, cursor, connection, batas_sesi):
 # ============================================================
 
 def simpan_komentar(cursor, connection, komentar_resource, video_id):
-    """
-    Menerima resource komentar utama maupun balasan.
-    Keduanya disimpan ke tabel yang sama tanpa kolom jenis/parent_id.
-    """
     snippet = komentar_resource.get("snippet", {})
     comment_id = komentar_resource.get("id")
 
     if not comment_id:
         return 0
 
-    author = snippet.get("authorDisplayName", "Tidak diketahui")
-    teks = snippet.get("textOriginal") or snippet.get("textDisplay", "")
+    author_name = snippet.get("authorDisplayName", "Tidak diketahui")
+    comment_text = snippet.get("textOriginal") or snippet.get("textDisplay", "")
+    like_count = snippet.get("likeCount", 0)
     tanggal_asli = snippet.get("publishedAt")
 
     if not tanggal_asli:
         logger.warning(f"Komentar {comment_id} tidak memiliki publishedAt.")
         return 0
 
-    tanggal_database = utc_ke_wib_naive(tanggal_asli)
-    waktu_crawling = waktu_database_sekarang()
+    comment_created_at_wib = parse_yt_ke_wib_aware(tanggal_asli)
+
+    if BATAS_AWAL_KOMENTAR is not None and comment_created_at_wib < BATAS_AWAL_KOMENTAR:
+        logger.debug(f"Komentar {comment_id} di luar batas waktu komentar, dilewati.")
+        return 0
+
+    comment_created_at_db = comment_created_at_wib.replace(tzinfo=None)
+    crawled_at_db = waktu_database_sekarang()
 
     try:
         cursor.execute(
             """
-            INSERT INTO public.komentar_youtube
-                (comment_id, author, komentar, tanggal, video_id, waktu_crawling)
-            VALUES (%s, %s, %s, %s, %s, %s)
+            SELECT judul, published_at
+            FROM public.video_youtube
+            WHERE video_id = %s
+            """,
+            (video_id,),
+        )
+        video_row = cursor.fetchone()
+        video_title = video_row[0] if video_row else None
+        video_created_at = video_row[1] if video_row else None
+
+        cursor.execute(
+            """
+            INSERT INTO public.komentar_youtube (
+                comment_id,
+                video_id,
+                video_title,
+                video_created_at,
+                author_name,
+                comment_text,
+                comment_created_at,
+                like_count,
+                crawled_at
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (comment_id) DO UPDATE SET
-                video_id = COALESCE(
-                    komentar_youtube.video_id,
-                    EXCLUDED.video_id
-                ),
-                waktu_crawling = COALESCE(
-                    komentar_youtube.waktu_crawling,
-                    EXCLUDED.waktu_crawling
-                )
+                video_id = COALESCE(komentar_youtube.video_id, EXCLUDED.video_id),
+                video_title = COALESCE(komentar_youtube.video_title, EXCLUDED.video_title),
+                video_created_at = COALESCE(komentar_youtube.video_created_at, EXCLUDED.video_created_at),
+                like_count = EXCLUDED.like_count,
+                crawled_at = EXCLUDED.crawled_at
             RETURNING (xmax = 0) AS inserted
             """,
             (
                 comment_id,
-                author,
-                teks,
-                tanggal_database,
                 video_id,
-                waktu_crawling,
+                video_title,
+                video_created_at,
+                author_name,
+                comment_text,
+                comment_created_at_db,
+                like_count,
+                crawled_at_db,
             ),
         )
 
@@ -245,7 +269,9 @@ def simpan_komentar(cursor, connection, komentar_resource, video_id):
         connection.commit()
 
         if hasil and hasil[0]:
-            logger.info(f"KOMENTAR BARU TERSIMPAN | {comment_id}")
+            logger.info(
+                f"KOMENTAR BARU TERSIMPAN | {comment_id} | tgl_komentar={comment_created_at_db}"
+            )
             return 1
 
         logger.debug(f"Komentar sudah ada, dilewati: {comment_id}")
@@ -255,7 +281,9 @@ def simpan_komentar(cursor, connection, komentar_resource, video_id):
         connection.rollback()
         logger.error(f"Gagal menyimpan komentar {comment_id}: {e}")
         return 0
-    # ============================================================
+
+
+# ============================================================
 # 8. MENGAMBIL SELURUH BALASAN KOMENTAR
 # ============================================================
 
@@ -267,12 +295,6 @@ def ambil_semua_balasan(
     parent_comment_id,
     batas_sesi,
 ):
-    """
-    comments.list mengambil balasan per komentar utama.
-    Pagination balasan dijalankan sampai habis atau waktu sesi berakhir.
-    Jika sesi terhenti di tengah, balasan akan diperiksa ulang pada sesi berikutnya;
-    duplikasi dicegah oleh Primary Key comment_id.
-    """
     jumlah_baru = 0
     page_token = None
 
@@ -331,12 +353,6 @@ def ambil_komentar_video(
     video_id,
     batas_sesi,
 ):
-    """
-    Memproses satu halaman komentar utama beserta seluruh balasannya.
-    next_page_token disimpan setelah satu halaman selesai diproses.
-    Jika program berhenti di tengah halaman, halaman tersebut diulang
-    pada sesi berikutnya dan duplikasi dicegah oleh comment_id.
-    """
     jumlah_baru = 0
 
     cursor.execute(
@@ -406,8 +422,6 @@ def ambil_komentar_video(
 
                 total_balasan = thread_snippet.get("totalReplyCount", 0)
 
-                # Ambil seluruh balasan, bukan hanya cuplikan replies
-                # yang mungkin disertakan oleh commentThreads.list.
                 if total_balasan > 0 and masih_ada_waktu(batas_sesi):
                     jumlah_baru += ambil_semua_balasan(
                         youtube,
@@ -419,8 +433,6 @@ def ambil_komentar_video(
                     )
 
             if not halaman_selesai or not masih_ada_waktu(batas_sesi):
-                # Jangan majukan token jika halaman belum selesai.
-                # Halaman ini akan diulang pada jadwal berikutnya.
                 return jumlah_baru
 
             page_token = response.get("nextPageToken")
@@ -493,15 +505,10 @@ def ambil_komentar_video(
 
 
 # ============================================================
-# 10. MENGATUR STATUS VIDEO UNTUK SESI BARU
+# 10. MENYIAPKAN VIDEO UNTUK EKSEKUSI SAAT DIPICU SCHEDULER
 # ============================================================
 
 def siapkan_video_sesi_baru(cursor, connection):
-    """
-    Video yang sudah selesai pada hari sebelumnya diperiksa ulang dari awal
-    untuk menemukan komentar/balasan terbaru. Video yang belum selesai tetap
-    melanjutkan next_page_token terakhir.
-    """
     cursor.execute(
         """
         UPDATE public.video_youtube
@@ -511,39 +518,21 @@ def siapkan_video_sesi_baru(cursor, connection):
         """
     )
     connection.commit()
-    # ============================================================
-# 11. PROSES ETL PUKUL 22.00-23.00 WIB
+
+
+# ============================================================
+# 11. PROSES ETL
 # ============================================================
 
 def jalankan_etl():
-    sekarang = waktu_sekarang()
-
-    awal_sesi = datetime.combine(
-        sekarang.date(),
-        JAM_MULAI,
-        tzinfo=WIB,
-    )
-    akhir_sesi = datetime.combine(
-        sekarang.date(),
-        JAM_SELESAI,
-        tzinfo=WIB,
-    )
-
-    # Jika dijalankan sebelum pukul 22.00, tunggu sampai jadwal mulai.
-    if sekarang < awal_sesi:
-        logger.info("Menunggu sampai pukul 22.00 WIB...")
-        while waktu_sekarang() < awal_sesi:
-            time.sleep(1)
-
-    if waktu_sekarang() >= akhir_sesi:
-        logger.warning("Waktu sesi 22.00-23.00 WIB sudah berakhir. ETL tidak dijalankan.")
-        return
+    mulai_eksekusi = waktu_sekarang()
+    batas_sesi = mulai_eksekusi + timedelta(minutes=MAX_RUN_MINUTES)
 
     logger.info("=" * 65)
     logger.info("MULAI PROSES ETL KOMENTAR YOUTUBE MBG")
     logger.info(f"Kata kunci: {KEYWORD}")
-    logger.info(f"Video sejak: {TANGGAL_MULAI_VIDEO.strftime('%d-%m-%Y %H:%M WIB')}")
-    logger.info("Waktu crawling: 22.00-23.00 WIB")
+    logger.info(f"Batas awal created_at video: {TANGGAL_MULAI_VIDEO.strftime('%d-%m-%Y %H:%M WIB')}")
+    logger.info(f"Waktu eksekusi saat ini: {mulai_eksekusi.strftime('%d-%m-%Y %H:%M:%S WIB')}")
     logger.info("=" * 65)
 
     youtube = koneksi_youtube()
@@ -556,32 +545,17 @@ def jalankan_etl():
 
         siapkan_video_sesi_baru(cursor, connection)
 
-        total_video_ditemukan = 0
+        total_video_ditemukan = cari_dan_simpan_video(
+            youtube,
+            cursor,
+            connection,
+            batas_sesi,
+        )
+
         total_video_diperiksa = 0
         total_komentar_baru = 0
 
-        waktu_pencarian_berikutnya = waktu_sekarang()
-
-        while masih_ada_waktu(akhir_sesi):
-            siklus_mulai = time.monotonic()
-
-            # Cari video baru saat awal sesi dan setiap 15 menit.
-            if waktu_sekarang() >= waktu_pencarian_berikutnya:
-                total_video_ditemukan += cari_dan_simpan_video(
-                    youtube,
-                    cursor,
-                    connection,
-                    akhir_sesi,
-                )
-                waktu_pencarian_berikutnya = (
-                    waktu_sekarang()
-                    + timedelta(minutes=SEARCH_REFRESH_MINUTES)
-                )
-
-            if not masih_ada_waktu(akhir_sesi):
-                break
-
-            # Ambil video yang masih pending atau belum selesai.
+        if masih_ada_waktu(batas_sesi):
             cursor.execute(
                 """
                 SELECT video_id, judul
@@ -593,13 +567,11 @@ def jalankan_etl():
             daftar_video = cursor.fetchall()
 
             if not daftar_video:
-                logger.info(
-                    "Belum ada video yang perlu diproses. "
-                    "Menunggu jadwal pemeriksaan berikutnya."
-                )
+                logger.info("Tidak ada video baru atau berstatus pending untuk diperiksa.")
             else:
                 for video_id, judul in daftar_video:
-                    if not masih_ada_waktu(akhir_sesi):
+                    if not masih_ada_waktu(batas_sesi):
+                        logger.info("Batas waktu satu putaran eksekusi tercapai, progres disimpan.")
                         break
 
                     logger.info(f"Memeriksa video: {judul} | {video_id}")
@@ -610,32 +582,23 @@ def jalankan_etl():
                         cursor,
                         connection,
                         video_id,
-                        akhir_sesi,
+                        batas_sesi,
                     )
 
-            logger.info(
-                f"Ringkasan sementara: video diperiksa={total_video_diperiksa}, "
-                f"komentar baru={total_komentar_baru}"
-            )
-
-            if not masih_ada_waktu(akhir_sesi):
-                break
-
-            durasi_siklus = time.monotonic() - siklus_mulai
-            waktu_tunggu = max(
-                0,
-                POLL_INTERVAL_MINUTES * 60 - durasi_siklus,
-            )
-            sisa_waktu = (akhir_sesi - waktu_sekarang()).total_seconds()
-            time.sleep(min(waktu_tunggu, max(0, sisa_waktu)))
+        ringkasan = {
+            "total_video_ditemukan": total_video_ditemukan,
+            "total_video_diperiksa": total_video_diperiksa,
+            "total_komentar_baru": total_komentar_baru,
+        }
 
         logger.info("=" * 65)
         logger.info("PROSES ETL SELESAI")
         logger.info(f"Total hasil video pencarian: {total_video_ditemukan}")
         logger.info(f"Total video diperiksa: {total_video_diperiksa}")
         logger.info(f"Total komentar baru tersimpan: {total_komentar_baru}")
-        logger.info("Batas akhir sesi: 23.00 WIB")
         logger.info("=" * 65)
+
+        return ringkasan
 
     finally:
         if cursor is not None:
