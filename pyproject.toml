@@ -1,3 +1,7 @@
-Ini, TOML
+[project]
+name = "crawling-sentimen-mbg"
+version = "0.1.0"
+requires-python = ">=3.11"
+
 [tool.vercel]
 entrypoint = "api_server:app"
