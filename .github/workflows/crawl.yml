@@ -1,9 +1,7 @@
 name: Crawling YouTube MBG ETL
 
 on:
-  # Bisa dipicu manual dari tab Actions atau via API GitHub
   workflow_dispatch:
-  # Jalan otomatis setiap 6 jam sekali (UTC)
   schedule:
     - cron: '0 */6 * * *'
 
