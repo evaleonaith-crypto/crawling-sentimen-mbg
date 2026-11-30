@@ -1,2 +1,14 @@
+
+[project]
+name = "crawling-sentimen-mbg"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi",
+    "uvicorn",
+    "psycopg2-binary",
+    "google-api-python-client"
+]
+
 [tool.vercel]
 entrypoint = "api_server:app"
