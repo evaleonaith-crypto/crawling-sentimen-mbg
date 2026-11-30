@@ -1,11 +1,8 @@
+
 import os
-from fastapi import FastAPI, Header, HTTPException
-import uvicorn
-from crawling_mbg import jalankan_etl
+from fastapi import FastAPI, Request, HTTPException
 
 app = FastAPI(title="API Crawling MBG")
-
-SECRET_API_KEY = os.getenv("SECRET_API_KEY", "eppoyy")
 
 
 @app.get("/")
@@ -17,27 +14,44 @@ def home():
 
 
 @app.post("/run-crawling")
-def trigger_etl(x_api_key: str | None = Header(default=None, alias="X-API-Key")):
-    if not SECRET_API_KEY or x_api_key != SECRET_API_KEY:
+def trigger_etl(request: Request):
+
+    # Ambil API key dari kedua kemungkinan nama header
+    x_api_key = (
+        request.headers.get("x-api-key")
+        or request.headers.get("x_api_key")
+    )
+
+    secret_api_key = os.getenv("SECRET_API_KEY")
+
+    if not secret_api_key:
+        raise HTTPException(
+            status_code=500,
+            detail="SECRET_API_KEY belum dikonfigurasi di Vercel",
+        )
+
+    if x_api_key != secret_api_key:
         raise HTTPException(
             status_code=401,
             detail="Unauthorized: Invalid API Key",
         )
 
     try:
+        # Import ETL hanya ketika endpoint dipanggil
+        from crawling_mbg import jalankan_etl
+
         ringkasan = jalankan_etl()
+
         return {
             "status": "success",
             "message": "Pipeline crawling MBG berhasil dieksekusi!",
             "data": ringkasan,
         }
+
     except Exception as e:
+        print(f"ETL ERROR: {repr(e)}")
+
         raise HTTPException(
             status_code=500,
-            detail=str(e),
+            detail="Terjadi kesalahan saat menjalankan ETL. Periksa Runtime Logs.",
         )
-
-
-if __name__ == "__main__":
-    port = int(os.getenv("PORT", "8000"))
-    uvicorn.run(app, host="0.0.0.0", port=port)
